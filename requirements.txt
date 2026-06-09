@@ -1,0 +1,4 @@
+azure-identity>=1.15
+azure-mgmt-databricks>=2.0
+azure-mgmt-resource>=23.0
+requests>=2.31
