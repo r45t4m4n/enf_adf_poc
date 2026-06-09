@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Count successful and failed Databricks pipeline runs across an Azure subscription.
+"""Count successful and failed Databricks job runs across an Azure subscription.
 
 This script discovers every Azure Databricks workspace in a given subscription,
 connects to each workspace's REST API, and tallies the outcomes of recent
-Delta Live Tables (DLT) "pipeline" updates. Results are aggregated per workspace
-and as a subscription-wide total.
+Databricks Jobs runs (i.e. job/pipeline executions). Results are aggregated per
+workspace and as a subscription-wide total.
 
 Authentication uses azure-identity's DefaultAzureCredential, so it works with an
 Azure CLI login (`az login`), a managed identity, or a service principal supplied
@@ -45,23 +45,23 @@ from azure.mgmt.databricks import AzureDatabricksManagementClient
 DATABRICKS_LOGIN_APP_ID = "2ff814a6-3304-4ab8-85cb-cd0e6f879c1d"
 DATABRICKS_SCOPE = f"{DATABRICKS_LOGIN_APP_ID}/.default"
 
-# DLT pipeline update states, grouped into the buckets we report on.
-# See https://docs.databricks.com/api/azure/workspace/pipelines/listupdates
-SUCCESS_STATES = {"COMPLETED"}
-FAILED_STATES = {"FAILED", "CANCELED"}
+# Job run terminal result states, grouped into the buckets we report on.
+# See https://docs.databricks.com/api/azure/workspace/jobs/listruns
+SUCCESS_STATES = {"SUCCESS"}
+FAILED_STATES = {"FAILED", "TIMEDOUT", "ERROR", "CANCELED", "MAXIMUM_CONCURRENT_RUNS_REACHED"}
 
-LOG = logging.getLogger("databricks_pipeline_counts")
+LOG = logging.getLogger("databricks_job_run_counts")
 
 
 @dataclass
 class WorkspaceResult:
-    """Aggregated pipeline outcome counts for a single workspace."""
+    """Aggregated job-run outcome counts for a single workspace."""
 
     name: str
     url: str
     succeeded: int = 0
     failed: int = 0
-    pipelines: int = 0
+    runs: int = 0
     other_states: Counter = field(default_factory=Counter)
     error: str | None = None
 
@@ -91,26 +91,39 @@ class DatabricksWorkspaceClient:
         resp.raise_for_status()
         return resp.json()
 
-    def list_pipelines(self) -> Iterable[dict]:
-        """Yield every pipeline in the workspace, following pagination."""
+    def list_runs(
+        self,
+        start_time_from_ms: int | None = None,
+        start_time_to_ms: int | None = None,
+        completed_only: bool = True,
+    ) -> Iterable[dict]:
+        """Yield job runs in the workspace, following pagination.
+
+        Args:
+            start_time_from_ms: If set, only runs that started at or after this
+                epoch-millisecond timestamp are returned (server-side filter).
+            start_time_to_ms: If set, only runs that started at or before this
+                epoch-millisecond timestamp are returned (server-side filter).
+            completed_only: If True, ask the API for terminated/completed runs only.
+        """
         page_token: str | None = None
         while True:
-            params = {"max_results": 100}
+            params: dict = {
+                "limit": 25,
+                "expand_tasks": "false",
+                "completed_only": "true" if completed_only else "false",
+            }
+            if start_time_from_ms is not None:
+                params["start_time_from"] = start_time_from_ms
+            if start_time_to_ms is not None:
+                params["start_time_to"] = start_time_to_ms
             if page_token:
                 params["page_token"] = page_token
-            payload = self._get("/api/2.0/pipelines", params=params)
-            yield from payload.get("statuses", [])
+            payload = self._get("/api/2.1/jobs/runs/list", params=params)
+            yield from payload.get("runs", [])
             page_token = payload.get("next_page_token")
             if not page_token:
                 break
-
-    def list_updates(self, pipeline_id: str, max_results: int = 25) -> list[dict]:
-        """Return recent updates for a pipeline, newest first."""
-        payload = self._get(
-            f"/api/2.0/pipelines/{pipeline_id}/updates",
-            params={"max_results": max_results},
-        )
-        return payload.get("updates", [])
 
 
 def discover_workspaces(
@@ -130,41 +143,48 @@ def discover_workspaces(
     return workspaces
 
 
-def _update_timestamp(update: dict) -> datetime | None:
-    """Best-effort extraction of an update's creation time as an aware datetime."""
-    raw = update.get("creation_time")
-    if raw is None:
-        return None
-    # The API returns epoch milliseconds.
-    try:
-        return datetime.fromtimestamp(int(raw) / 1000, tz=timezone.utc)
-    except (TypeError, ValueError, OverflowError):
-        return None
+def _run_result_state(run: dict) -> str:
+    """Extract a run's terminal result state across API response shapes.
+
+    Newer responses expose `status.termination_details.code`; older ones expose
+    `state.result_state`. Falls back to the lifecycle state when neither is set.
+    """
+    status = run.get("status") or {}
+    termination = status.get("termination_details") or {}
+    if termination.get("code"):
+        return str(termination["code"]).upper()
+
+    state = run.get("state") or {}
+    if state.get("result_state"):
+        return str(state["result_state"]).upper()
+    if state.get("life_cycle_state"):
+        return str(state["life_cycle_state"]).upper()
+    return "UNKNOWN"
 
 
 def count_workspace(
-    name: str, url: str, token: str, cutoff: datetime | None
+    name: str,
+    url: str,
+    token: str,
+    start_time_from_ms: int | None,
+    start_time_to_ms: int | None,
 ) -> WorkspaceResult:
-    """Tally pipeline update outcomes for one workspace."""
+    """Tally job-run outcomes for one workspace."""
     result = WorkspaceResult(name=name, url=url)
     client = DatabricksWorkspaceClient(url, token)
     try:
-        for pipeline in client.list_pipelines():
-            result.pipelines += 1
-            pipeline_id = pipeline.get("pipeline_id")
-            if not pipeline_id:
-                continue
-            for update in client.list_updates(pipeline_id):
-                when = _update_timestamp(update)
-                if cutoff and when and when < cutoff:
-                    continue
-                state = (update.get("state") or "UNKNOWN").upper()
-                if state in SUCCESS_STATES:
-                    result.succeeded += 1
-                elif state in FAILED_STATES:
-                    result.failed += 1
-                else:
-                    result.other_states[state] += 1
+        for run in client.list_runs(
+            start_time_from_ms=start_time_from_ms,
+            start_time_to_ms=start_time_to_ms,
+        ):
+            result.runs += 1
+            state = _run_result_state(run)
+            if state in SUCCESS_STATES:
+                result.succeeded += 1
+            elif state in FAILED_STATES:
+                result.failed += 1
+            else:
+                result.other_states[state] += 1
     except requests.HTTPError as exc:
         result.error = f"HTTP error: {exc}"
         LOG.error("Workspace %s: %s", name, result.error)
@@ -174,22 +194,52 @@ def count_workspace(
     return result
 
 
-def render_text(results: list[WorkspaceResult], cutoff: datetime | None) -> str:
+@dataclass
+class TimeWindow:
+    """An optional [start, end) time filter for job runs."""
+
+    start: datetime | None = None
+    end: datetime | None = None
+    label: str = "all available runs"
+
+    @property
+    def start_ms(self) -> int | None:
+        return int(self.start.timestamp() * 1000) if self.start else None
+
+    @property
+    def end_ms(self) -> int | None:
+        return int(self.end.timestamp() * 1000) if self.end else None
+
+
+def month_window(month: str) -> TimeWindow:
+    """Build a TimeWindow spanning a calendar month given as 'YYYY-MM' (UTC)."""
+    try:
+        start = datetime.strptime(month, "%Y-%m").replace(tzinfo=timezone.utc)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid --month {month!r}; expected format YYYY-MM (e.g. 2026-05)."
+        ) from exc
+    # First day of the following month.
+    if start.month == 12:
+        end = start.replace(year=start.year + 1, month=1)
+    else:
+        end = start.replace(month=start.month + 1)
+    return TimeWindow(start=start, end=end, label=f"runs in {start.strftime('%Y-%m')}")
+
+
+def render_text(results: list[WorkspaceResult], window: TimeWindow) -> str:
     lines: list[str] = []
-    window = (
-        f"updates since {cutoff.isoformat()}" if cutoff else "all available updates"
-    )
-    lines.append(f"Databricks pipeline run counts ({window})")
+    lines.append(f"Databricks job run counts ({window.label})")
     lines.append("=" * 60)
 
-    total_success = total_failed = total_pipelines = 0
+    total_success = total_failed = total_runs = 0
     for r in sorted(results, key=lambda x: x.name.lower()):
         lines.append(f"\nWorkspace: {r.name}")
         lines.append(f"  URL:       {r.url}")
         if r.error:
             lines.append(f"  ERROR:     {r.error}")
             continue
-        lines.append(f"  Pipelines: {r.pipelines}")
+        lines.append(f"  Runs:      {r.runs}")
         lines.append(f"  Succeeded: {r.succeeded}")
         lines.append(f"  Failed:    {r.failed}")
         if r.other_states:
@@ -197,24 +247,28 @@ def render_text(results: list[WorkspaceResult], cutoff: datetime | None) -> str:
             lines.append(f"  Other:     {other}")
         total_success += r.succeeded
         total_failed += r.failed
-        total_pipelines += r.pipelines
+        total_runs += r.runs
 
     lines.append("\n" + "=" * 60)
     lines.append("SUBSCRIPTION TOTAL")
     lines.append(f"  Workspaces: {len(results)}")
-    lines.append(f"  Pipelines:  {total_pipelines}")
+    lines.append(f"  Runs:       {total_runs}")
     lines.append(f"  Succeeded:  {total_success}")
     lines.append(f"  Failed:     {total_failed}")
     return "\n".join(lines)
 
 
-def render_json(results: list[WorkspaceResult], cutoff: datetime | None) -> str:
+def render_json(results: list[WorkspaceResult], window: TimeWindow) -> str:
     payload = {
-        "since": cutoff.isoformat() if cutoff else None,
+        "window": {
+            "label": window.label,
+            "start": window.start.isoformat() if window.start else None,
+            "end": window.end.isoformat() if window.end else None,
+        },
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "totals": {
             "workspaces": len(results),
-            "pipelines": sum(r.pipelines for r in results),
+            "runs": sum(r.runs for r in results),
             "succeeded": sum(r.succeeded for r in results),
             "failed": sum(r.failed for r in results),
         },
@@ -222,7 +276,7 @@ def render_json(results: list[WorkspaceResult], cutoff: datetime | None) -> str:
             {
                 "name": r.name,
                 "url": r.url,
-                "pipelines": r.pipelines,
+                "runs": r.runs,
                 "succeeded": r.succeeded,
                 "failed": r.failed,
                 "other_states": dict(r.other_states),
@@ -237,8 +291,8 @@ def render_json(results: list[WorkspaceResult], cutoff: datetime | None) -> str:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Count successful and failed Databricks pipeline (Delta Live Tables) "
-            "runs across all workspaces in an Azure subscription."
+            "Count successful and failed Databricks job runs across all "
+            "workspaces in an Azure subscription."
         )
     )
     parser.add_argument(
@@ -246,13 +300,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         required=True,
         help="Azure subscription ID to scan for Databricks workspaces.",
     )
-    parser.add_argument(
+    window = parser.add_mutually_exclusive_group()
+    window.add_argument(
+        "--month",
+        default=None,
+        metavar="YYYY-MM",
+        help="Report on job runs started in this calendar month (UTC), e.g. 2026-05.",
+    )
+    window.add_argument(
         "--since-hours",
         type=float,
         default=None,
         help=(
-            "Only count pipeline updates from the last N hours. "
-            "Defaults to all available updates."
+            "Only count job runs started in the last N hours. "
+            "Defaults to all available runs."
         ),
     )
     parser.add_argument(
@@ -276,9 +337,17 @@ def main(argv: list[str] | None = None) -> int:
         format="%(levelname)s %(message)s",
     )
 
-    cutoff: datetime | None = None
-    if args.since_hours is not None:
-        cutoff = datetime.now(timezone.utc) - timedelta(hours=args.since_hours)
+    if args.month is not None:
+        try:
+            window = month_window(args.month)
+        except ValueError as exc:
+            LOG.error("%s", exc)
+            return 2
+    elif args.since_hours is not None:
+        start = datetime.now(timezone.utc) - timedelta(hours=args.since_hours)
+        window = TimeWindow(start=start, label=f"runs since {start.isoformat()}")
+    else:
+        window = TimeWindow()
 
     credential = DefaultAzureCredential()
 
@@ -291,7 +360,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if not workspaces:
         LOG.warning("No Databricks workspaces found in the subscription.")
-        print(render_text([], cutoff) if not args.json else render_json([], cutoff))
+        print(render_json([], window) if args.json else render_text([], window))
         return 0
 
     LOG.info("Found %d workspace(s)", len(workspaces))
@@ -302,9 +371,11 @@ def main(argv: list[str] | None = None) -> int:
     results: list[WorkspaceResult] = []
     for name, url in workspaces:
         LOG.info("Scanning workspace %s (%s)", name, url)
-        results.append(count_workspace(name, url, token, cutoff))
+        results.append(
+            count_workspace(name, url, token, window.start_ms, window.end_ms)
+        )
 
-    output = render_json(results, cutoff) if args.json else render_text(results, cutoff)
+    output = render_json(results, window) if args.json else render_text(results, window)
     print(output)
     return 0
 
